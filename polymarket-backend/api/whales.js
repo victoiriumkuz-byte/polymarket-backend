@@ -1,10 +1,6 @@
-// api/whales.js — Polymarket Whale Tracker backend
-// Деплоить в: polymarket-backend-two.vercel.app/api/whales
-// Использует публичный Polymarket Data API — без авторизации
+// api/whales.js — Polymarket Whale Tracker
+// Использует реальные публичные endpoints Polymarket
 
-const DATA_API = 'https://data-api.polymarket.com';
-
-// CORS headers
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
@@ -14,127 +10,98 @@ const CORS = {
 
 export default async function handler(req, res) {
   if (req.method === 'OPTIONS') {
-    return res.status(200).setHeaders(CORS).end();
+    return res.status(200).set(CORS).end();
   }
-
   Object.entries(CORS).forEach(([k, v]) => res.setHeader(k, v));
 
-  const { action, address, window: win = '7d' } = req.query;
+  const { action, address } = req.query;
 
   try {
-    // ── 1. Leaderboard ──────────────────────────────────────────────
-    if (!action || action === 'leaderboard') {
-      const [byProfit, byVolume] = await Promise.all([
-        fetchPM(`/leaderboard?window=${win}&limit=20&sortBy=PROFIT`),
-        fetchPM(`/leaderboard?window=${win}&limit=20&sortBy=VOLUME`),
-      ]);
 
-      // Merge: combine profit and volume rankings, deduplicate
+    // ── 1. Крупные сделки — последние BUY > $10k ─────────────────
+    if (!action || action === 'bigtrades') {
+      const trades = await fetchData(
+        '/trades?filterType=CASH&filterAmount=10000&limit=30&takerOnly=false'
+      );
+      const list = Array.isArray(trades) ? trades : [];
+      // Дедупликация по кошельку — берём самую крупную сделку каждого
       const walletMap = {};
-      (byProfit || []).forEach((t, i) => {
-        walletMap[t.proxyWallet] = {
-          ...t,
-          profitRank: i + 1,
-          volumeRank: null,
-        };
-      });
-      (byVolume || []).forEach((t, i) => {
-        if (walletMap[t.proxyWallet]) {
-          walletMap[t.proxyWallet].volumeRank = i + 1;
-        } else {
-          walletMap[t.proxyWallet] = {
-            ...t,
-            profitRank: null,
-            volumeRank: i + 1,
-          };
+      list.forEach(t => {
+        const key = t.proxyWallet;
+        if (!walletMap[key] || (t.size * t.price) > (walletMap[key].size * walletMap[key].price)) {
+          walletMap[key] = t;
         }
       });
-
-      const traders = Object.values(walletMap)
-        .sort((a, b) => (a.profitRank || 99) - (b.profitRank || 99))
+      const unique = Object.values(walletMap)
+        .sort((a, b) => (b.size * b.price) - (a.size * a.price))
         .slice(0, 20);
-
-      return res.status(200).json({ traders, window: win });
+      return res.status(200).json({ trades: unique });
     }
 
-    // ── 2. Wallet positions (open bets) ─────────────────────────────
+    // ── 2. Позиции кошелька ──────────────────────────────────────
     if (action === 'positions' && address) {
-      const positions = await fetchPM(
-        `/positions?user=${address}&sizeThreshold=10&sortBy=CURRENT&sortDirection=DESC&limit=10`
+      const data = await fetchData(
+        `/positions?user=${address}&sizeThreshold=50&sortBy=CURRENT&sortDirection=DESC&limit=15`
       );
-      return res.status(200).json({ positions: positions || [] });
+      return res.status(200).json({ positions: Array.isArray(data) ? data : [] });
     }
 
-    // ── 3. Wallet recent activity (trades) ──────────────────────────
-    if (action === 'activity' && address) {
-      const activity = await fetchPM(
-        `/activity?user=${address}&type=TRADE&limit=10`
-      );
-      return res.status(200).json({ activity: activity || [] });
-    }
-
-    // ── 4. Big trades — recent $10k+ trades on the whole platform ───
+    // ── 3. Крупные держатели на горячих рынках ───────────────────
     if (action === 'bigmoves') {
-      // Get top markets by volume first
       const markets = await fetchGamma(
-        '/markets?active=true&order=volume24hr&ascending=false&limit=10'
+        '/markets?active=true&order=volume24hr&ascending=false&limit=8'
       );
-
       if (!markets || !markets.length) {
         return res.status(200).json({ moves: [] });
       }
 
-      // For top 5 markets get their top holders
-      const holderPromises = markets.slice(0, 5).map(m =>
-        fetchPM(`/positions?market=${m.conditionId}&sizeThreshold=1000&sortBy=CURRENT&limit=5`)
-          .then(holders => ({ market: m, holders: holders || [] }))
-          .catch(() => ({ market: m, holders: [] }))
+      const results = await Promise.allSettled(
+        markets.slice(0, 5).map(m =>
+          fetchData(`/positions?market=${m.conditionId}&sizeThreshold=5000&sortBy=CURRENT&sortDirection=DESC&limit=3`)
+            .then(holders => ({ market: m, holders: Array.isArray(holders) ? holders : [] }))
+        )
       );
 
-      const results = await Promise.all(holderPromises);
+      const moves = results
+        .filter(r => r.status === 'fulfilled')
+        .flatMap(r => {
+          const { market, holders } = r.value;
+          let yesPrice = null;
+          try {
+            const prices = typeof market.outcomePrices === 'string'
+              ? JSON.parse(market.outcomePrices) : market.outcomePrices;
+            yesPrice = Math.round(parseFloat(prices[0]) * 100);
+          } catch {}
+          return holders.map(h => ({
+            market: { question: market.question, slug: market.slug, yesPrice, volume: market.volume },
+            holder: {
+              wallet: h.proxyWallet,
+              name: h.name || h.pseudonym || shortAddr(h.proxyWallet),
+              profileImage: h.profileImage || '',
+              currentValue: h.currentValue,
+              outcome: h.outcome,
+              percentPnl: h.percentPnl,
+            },
+          }));
+        });
 
-      const moves = results.flatMap(({ market, holders }) =>
-        holders.map(h => ({
-          market: {
-            question: market.question,
-            slug: market.slug,
-            yesPrice: market.outcomePrices
-              ? Math.round(parseFloat(JSON.parse(market.outcomePrices)[0]) * 100)
-              : null,
-            volume: market.volume,
-          },
-          holder: {
-            wallet: h.proxyWallet,
-            name: h.name || h.pseudonym || shortAddr(h.proxyWallet),
-            currentValue: h.currentValue,
-            size: h.size,
-            outcome: h.outcome,
-            pnlPct: h.percentPnl,
-          },
-        }))
-      );
-
-      // Sort by currentValue desc (biggest positions first)
       moves.sort((a, b) => (b.holder.currentValue || 0) - (a.holder.currentValue || 0));
-
       return res.status(200).json({ moves: moves.slice(0, 20) });
     }
 
-    return res.status(400).json({ error: 'Unknown action' });
+    return res.status(400).json({ error: 'Unknown action. Use: bigtrades, positions, bigmoves' });
 
   } catch (e) {
-    console.error('Whale API error:', e);
+    console.error('Whale API error:', e.message);
     return res.status(500).json({ error: e.message });
   }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────
-
-async function fetchPM(path) {
-  const url = DATA_API + path;
+async function fetchData(path) {
+  const url = 'https://data-api.polymarket.com' + path;
   const resp = await fetch(url, {
     headers: { 'Accept': 'application/json' },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(9000),
   });
   if (!resp.ok) throw new Error(`Data API ${resp.status}: ${path}`);
   return resp.json();
@@ -144,13 +111,13 @@ async function fetchGamma(path) {
   const url = 'https://gamma-api.polymarket.com' + path;
   const resp = await fetch(url, {
     headers: { 'Accept': 'application/json' },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(9000),
   });
   if (!resp.ok) throw new Error(`Gamma API ${resp.status}: ${path}`);
   return resp.json();
 }
 
 function shortAddr(addr) {
-  if (!addr) return '—';
+  if (!addr) return 'Аноним';
   return addr.slice(0, 6) + '…' + addr.slice(-4);
 }
